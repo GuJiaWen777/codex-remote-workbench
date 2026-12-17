@@ -1,4 +1,4 @@
-"""One-shot POSIX worker. Trusted policy arrives from the local MCP configuration.
+"""POSIX worker with one-shot writes and optional short-lived read sessions. Trusted policy arrives from the local MCP configuration.
 
 This is an accidental-misuse guard, not a sandbox against a malicious SSH account.
 """
@@ -17,6 +17,7 @@ import uuid
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_PATCH_BYTES = 60000
 STATE_NAME = ".remote-workbench"
+VIRTUAL_ROOTS = {Path("/proc"), Path("/sys"), Path("/dev")}
 
 
 class GuardError(Exception):
@@ -42,13 +43,18 @@ def reject_symlinks(path):
         require(not item.is_symlink(), "Symlink paths are not supported")
 
 
-def workspace(policy, workdir):
+def resolve_workspace(workdir):
     require(isinstance(workdir, str) and workdir.startswith("/"), "workdir must be absolute POSIX path")
     path = Path(workdir)
     require(".." not in path.parts and STATE_NAME not in path.parts, "Invalid workspace path")
     reject_symlinks(path)
     path = path.resolve(strict=True)
     require(path.is_dir(), "Workspace must exist")
+    return path
+
+
+def workspace(policy, workdir):
+    path = resolve_workspace(workdir)
     for raw in policy["roots"]:
         root = Path(raw)
         require(root.is_absolute() and root != Path("/") and ".." not in root.parts, "Invalid allowed root")
@@ -75,7 +81,8 @@ def contents(path):
     if not path.exists():
         return None
     require(path.stat().st_size <= MAX_FILE_BYTES, "File exceeds size limit")
-    value = path.read_bytes()
+    with path.open("rb") as stream:
+        value = stream.read(MAX_FILE_BYTES + 1)
     require(len(value) <= MAX_FILE_BYTES, "File exceeds size limit")
     value.decode("utf-8")
     require(b"\x00" not in value, "Binary files are not supported")
@@ -110,18 +117,35 @@ def patch_targets(patch):
     return targets
 
 
+def readable_path(path):
+    require(not VIRTUAL_ROOTS.intersection({path, *path.parents}), "Virtual filesystem is excluded")
+
+
 def inspect(request, workdir):
     paths = request["paths"]
     require(isinstance(paths, list) and 0 < len(paths) <= 32, "Inspect 1 to 32 files")
     result = []
     total_bytes = 0
+    start, end = request.get("startLine", 1), request.get("endLine")
+    partial = "startLine" in request or "endLine" in request
+    require(type(start) is int and start > 0 and (end is None or type(end) is int and end >= start),
+            "Invalid line range")
+    require(not partial or request.get("includeContent", True), "Line ranges require content")
     for name in paths:
-        value = contents(safe_target(workdir, name))
+        require(not any(sensitive(part) for part in clean_relative(name).split("/")), "Sensitive path is excluded")
+        target = safe_target(workdir, name)
+        readable_path(target)
+        value = contents(target)
         total_bytes += len(value or b"")
         require(total_bytes <= MAX_FILE_BYTES, "Combined inspection exceeds 2 MiB")
         item = {"path": name, "sha256": digest(value), "exists": value is not None}
         if request.get("includeContent", True) and value is not None:
-            item["content"] = value.decode("utf-8")
+            text = value.decode("utf-8")
+            if partial:
+                lines = text.splitlines(keepends=True)
+                item.update(startLine=start, totalLines=len(lines))
+                text = "".join(lines[start - 1:end])
+            item["content"] = text
         result.append(item)
     return {"ok": True, "files": result}
 
@@ -132,15 +156,27 @@ def browse_dir(workdir, name):
     clean_relative(name)
     require(all(visible(part) for part in name.split('/')), "Hidden or excluded directory")
     path = workdir / name
+    readable_path(path)
     reject_symlinks(path)
     require(path.is_dir(), "Directory must exist")
     return path
 
 
-def visible(name):
+def sensitive(name):
     lower = name.lower()
-    return (not name.startswith(".") and lower not in {"node_modules", "__pycache__", "venv", "secrets", "credentials"}
-            and not lower.endswith((".pem", ".key", ".p12", ".pfx")))
+    return (
+        lower in {".ssh", ".gnupg", ".aws", ".kube", ".netrc", ".git-credentials",
+                  ".docker", "secrets", "credentials", "credentials.json", "shadow", "gshadow"}
+        or lower == ".env"
+        or lower.startswith(".env.") and lower not in {".env.example", ".env.sample", ".env.template"}
+        or lower.endswith((".pem", ".key", ".p12", ".pfx"))
+    )
+
+
+def visible(name):
+    return not name.startswith(".") and not sensitive(name) and name.lower() not in {
+        "node_modules", "__pycache__", "venv"
+    }
 
 
 def list_dir(request, workdir):
@@ -151,7 +187,7 @@ def list_dir(request, workdir):
     truncated = False
     with os.scandir(directory) as scan:
         for item in scan:
-            if not visible(item.name) or item.is_symlink():
+            if not visible(item.name) or Path(item.path) in VIRTUAL_ROOTS or item.is_symlink():
                 continue
             if not (item.is_dir(follow_symlinks=False) or item.is_file(follow_symlinks=False)):
                 continue
@@ -164,10 +200,16 @@ def list_dir(request, workdir):
 
 def search(request, workdir):
     start = browse_dir(workdir, request.get("path", "."))
-    query = request.get("query")
+    require(("query" in request) != ("queries" in request), "Choose query or queries")
+    queries = request.get("queries", [request.get("query")])
+    require(isinstance(queries, list) and 1 <= len(queries) <= 16 and
+            all(isinstance(q, str) and 0 < len(q) <= 256 and "\n" not in q and "\r" not in q for q in queries),
+            "Invalid search query")
+    mode = request.get("mode", "lines")
+    require(mode in ("lines", "files", "count"), "Invalid search mode")
     limit = request.get("limit", 50)
-    require(isinstance(query, str) and 0 < len(query) <= 256 and "\n" not in query and "\r" not in query, "Invalid search query")
-    require(isinstance(limit, int) and not isinstance(limit, bool) and 1 <= limit <= 200, "Invalid limit")
+    require(type(limit) is int and 1 <= limit <= 200, "Invalid limit")
+    count = 0
     matches, stack, scanned, total_bytes, skipped = [], [start], 0, 0, 0
     truncated = False
     while stack and not truncated:
@@ -179,7 +221,7 @@ def search(request, workdir):
                 if scanned > 10000:
                     truncated = True
                     break
-                if not visible(item.name) or item.is_symlink():
+                if not visible(item.name) or Path(item.path) in VIRTUAL_ROOTS or item.is_symlink():
                     continue
                 if item.is_dir(follow_symlinks=False):
                     stack.append(Path(item.path))
@@ -195,16 +237,26 @@ def search(request, workdir):
                     data = contents(path)
                     total_bytes += size
                     for number, line in enumerate(data.decode('utf-8').splitlines(), 1):
-                        if query in line:
-                            matches.append({"path": path.relative_to(workdir).as_posix(), "line": number, "text": line[:1000], "lineTruncated": len(line) > 1000})
-                            if len(matches) >= limit:
-                                truncated = True
-                                break
+                        if not (queries[0] in line if len(queries) == 1 else any(q in line for q in queries)):
+                            continue
+                        if mode == "count":
+                            count += 1
+                            continue
+                        match = {"path": path.relative_to(workdir).as_posix()}
+                        if mode == "lines":
+                            match.update(line=number, text=line[:1000], lineTruncated=len(line) > 1000)
+                        matches.append(match)
+                        if len(matches) >= limit:
+                            truncated = True
+                        if truncated or mode == "files":
+                            break
                 except (OSError, UnicodeError, GuardError):
                     skipped += 1
                 if truncated:
                     break
-    return {"ok": True, "matches": matches, "truncated": truncated, "skippedFiles": skipped, "scannedEntries": min(scanned, 10000), "scannedBytes": total_bytes}
+    result = {"count": count} if mode == "count" else {"matches": matches}
+    return {"ok": True, **result, "truncated": truncated, "skippedFiles": skipped,
+            "scannedEntries": min(scanned, 10000), "scannedBytes": total_bytes}
 
 
 @contextlib.contextmanager
@@ -275,16 +327,22 @@ def apply(request, workdir, root, policy):
             after = {name: contents(stage / name) for name in targets}
             for name, action in targets.items():
                 require((after[name] is None) == (action == "Delete"), "Unexpected staged result")
-            diffs = []
-            for name in targets:
-                diffs.extend(difflib.unified_diff((original[name] or b"").decode().splitlines(True),
-                                                (after[name] or b"").decode().splitlines(True),
-                                                fromfile="a/" + name, tofile="b/" + name))
             audit["afterHashes"] = {name: digest(value) for name, value in after.items()}
-            preview = "".join(diffs)
             base = {"ok": True, "jobId": job_id, "auditPath": str(audit_path),
-                    "files": [{"path": name, "action": targets[name], "before": digest(original[name]), "after": digest(after[name])} for name in targets],
-                    "diff": preview[:200000], "diffTruncated": len(preview) > 200000}
+                    "files": [{"path": name, "action": targets[name], "before": expected[name],
+                               "after": audit["afterHashes"][name]} for name in targets]}
+            if "previewHashes" in request:
+                audit["previewJobId"] = request["previewJobId"]
+                require(request.get("dryRun") is False and request["previewHashes"] == audit["afterHashes"],
+                        "PREVIEW_MISMATCH: staged content differs from preview")
+            else:
+                diffs = []
+                for name in targets:
+                    diffs.extend(difflib.unified_diff((original[name] or b"").decode().splitlines(True),
+                                                     (after[name] or b"").decode().splitlines(True),
+                                                     fromfile="a/" + name, tofile="b/" + name))
+                preview = "".join(diffs)
+                base.update(diff=preview[:200000], diffTruncated=len(preview) > 200000)
             if request.get("dryRun", True):
                 audit["status"] = "previewed"
                 save_audit()
@@ -349,7 +407,34 @@ def apply(request, workdir, root, policy):
 
 def handle(request):
     policy = request["policy"]
+    op = request["op"]
     workdir, root = workspace(policy, request["workdir"])
+    if op == "apply":
+        return apply(request, workdir, root, policy)
+    readable_path(workdir)
+    require(not any(sensitive(part) for part in workdir.parts), "Sensitive workspace is excluded")
+    if op != "batch":
+        return read_operation(request, workdir, policy)
+    operations = request.get("operations")
+    require(isinstance(operations, list) and 1 <= len(operations) <= 8, "Batch requires 1 to 8 reads")
+    require(all(isinstance(item, dict) and item.get("op") in ("doctor", "list", "search", "inspect")
+                and not {"host", "policy", "workdir", "operations"}.intersection(item)
+                for item in operations), "Only reads in the same workspace can be batched")
+    results = []
+    remaining = 7 * 1024 * 1024
+    for item in operations:
+        try:
+            result = read_operation(item, workdir, policy)
+            size = len(encode(result))
+            require(size <= remaining, "Batch output exceeds limit; split the batch")
+            remaining -= size
+        except (GuardError, OSError, UnicodeError, KeyError) as error:
+            result = {"ok": False, "error": str(error)[:1024]}
+        results.append(result)
+    return {"ok": all(result["ok"] for result in results), "results": results}
+
+
+def read_operation(request, workdir, policy):
     op = request["op"]
     if op == "doctor":
         executable = Path(policy["codexPath"])
@@ -363,9 +448,26 @@ def handle(request):
         return list_dir(request, workdir)
     if op == "search":
         return search(request, workdir)
-    if op == "apply":
-        return apply(request, workdir, root, policy)
     raise GuardError("Unknown operation")
+
+
+def encode(result):
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def read_session():
+    while True:
+        raw = sys.stdin.buffer.readline(256 * 1024 + 1)
+        if not raw or len(raw) > 256 * 1024 or not raw.endswith(b"\n"):
+            return
+        request = json.loads(raw)
+        try:
+            require(request["op"] in ("doctor", "list", "search", "inspect", "batch"), "Read session only")
+            result = handle(request)
+        except Exception as error:
+            result = {"ok": False, "error": str(error)}
+        sys.stdout.buffer.write(encode({"id": request["id"], "result": result}) + b"\n")
+        sys.stdout.buffer.flush()
 
 
 def main():
@@ -375,8 +477,11 @@ def main():
         result = handle(json.loads(raw))
     except Exception as error:
         result = {"ok": False, "error": str(error)}
-    print(json.dumps(result, ensure_ascii=False))
+    sys.stdout.buffer.write(encode(result) + b"\n")
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--read-session"]:
+        read_session()
+    else:
+        main()

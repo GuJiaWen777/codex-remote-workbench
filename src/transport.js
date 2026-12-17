@@ -1,12 +1,13 @@
+import { deflateSync } from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 
 const worker = await readFile(new URL('../remote/worker.py', import.meta.url), 'utf8');
-const encodedWorker = Buffer.from(worker).toString('base64');
+const encodedWorker = deflateSync(worker).toString('base64');
 
 export function sshInvocation(profile) {
   // Only trusted configuration reaches the remote command. Tool input travels on stdin.
-  const program = `import base64;exec(compile(base64.b64decode('${encodedWorker}'),'<remote-workbench>','exec'))`;
+  const program = `import base64,zlib;exec(compile(zlib.decompress(base64.b64decode('${encodedWorker}')),'<remote-workbench>','exec'))`;
   const quoted = "'" + program.replaceAll("'", "'\\''") + "'";
   return {
     command: 'ssh',
@@ -52,4 +53,79 @@ export function remoteCall(profile, input, spawnProcess = spawn) {
     });
     child.stdin.end(JSON.stringify({ ...input, policy: profile }));
   });
+}
+
+// One warm, read-only SSH worker per profile. Concurrent reads use the
+// one-shot path so replies never need to be multiplexed. Writes always exit.
+export function createTransport(spawnProcess = spawn, idleMs = 30_000) {
+  const sessions = new Map();
+  function open(profile, workdir) {
+    const { command, args } = sshInvocation(profile);
+    args[args.length - 1] += ' --read-session';
+    const child = spawnProcess(command, args, { shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    let pending, timer, sequence = 0, size = 0;
+    const chunks = [];
+    const session = { workdir, close, send, busy: false };
+    sessions.set(profile, session);
+
+    function close(error = new Error('SSH read session closed')) {
+      if (sessions.get(profile) !== session) return;
+      sessions.delete(profile);
+      clearTimeout(timer);
+      child.kill();
+      pending?.reject(error);
+      pending = undefined;
+    }
+    function send(input) {
+      return new Promise((resolve, reject) => {
+        const id = ++sequence;
+        const body = JSON.stringify({ ...input, policy: profile, id }) + '\n';
+        if (Buffer.byteLength(body) > 256 * 1024) {
+          close();
+          return reject(new Error('Request too large'));
+        }
+        session.busy = true;
+        pending = { id, resolve, reject };
+        clearTimeout(timer);
+        timer = setTimeout(() => close(new Error('SSH_TIMEOUT: read session timed out')), profile.timeoutMs);
+        child.stdin.write(body);
+      });
+    }
+    child.on('error', close);
+    child.stdin.on('error', close);
+    let stderr = '';
+    child.stderr.on('data', chunk => {
+      stderr = (stderr + chunk.toString()).slice(0, 4096);
+      if ((size += chunk.length) > 8 * 1024 * 1024) close(new Error('OUTPUT_LIMIT'));
+    });
+    child.on('close', code => close(new Error('SSH_EXIT_' + code + ': ' + stderr)));
+    child.stdout.on('data', chunk => {
+      if (!pending || (size += chunk.length) > 8 * 1024 * 1024) return close(new Error('OUTPUT_LIMIT or unsolicited response'));
+      chunks.push(chunk);
+      if (!chunk.includes(10)) return;
+      try {
+        const reply = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (reply.id !== pending.id || typeof reply.result?.ok !== 'boolean') throw new Error();
+        clearTimeout(timer);
+        pending.resolve(reply.result);
+        pending = undefined;
+        session.busy = false;
+        size = chunks.length = 0;
+        stderr = '';
+        timer = setTimeout(close, idleMs).unref();
+      } catch {
+        close(new Error('INVALID_RESPONSE: mismatched or malformed SSH read reply'));
+      }
+    });
+    return session;
+  }
+  return {
+    async call(profile, input) {
+      const existing = sessions.get(profile);
+      if (input.op === 'apply' || existing?.busy) return remoteCall(profile, input, spawnProcess);
+      if (existing && existing.workdir !== input.workdir) existing.close();
+      return (sessions.get(profile) ?? open(profile, input.workdir)).send(input);
+    },
+    close() { for (const session of sessions.values()) session.close(); },
+  };
 }

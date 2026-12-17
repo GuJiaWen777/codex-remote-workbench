@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -58,6 +59,66 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result["files"][0]["sha256"], worker.digest(b"old\n"))
         self.assertIsNone(result["files"][1]["sha256"])
 
+    def test_inspect_excludes_sensitive_paths(self):
+        for name in [".env", "nested/.env.local", ".ssh/config", "private.key"]:
+            with self.subTest(name=name), self.assertRaisesRegex(worker.GuardError, "Sensitive"):
+                worker.inspect({"paths": [name]}, self.root)
+
+    def test_partial_preserves_hash_and_line_endings(self):
+        data = "one\r\n第二行\r\nlast".encode()
+        self.file.write_bytes(data)
+        req = {"paths": ["test.txt", "absent"], "startLine": 2, "endLine": 2}
+        item, absent = worker.inspect(req, self.root)["files"]
+        self.assertEqual(item["content"], "第二行\r\n")
+        self.assertEqual(item["totalLines"], 3)
+        self.assertEqual(item["sha256"], worker.digest(data))
+        self.assertIsNone(absent["sha256"])
+        self.assertEqual(worker.inspect({**req, "startLine": 4, "endLine": 5}, self.root)["files"][0]["content"], "")
+        for override in [{"startLine": 0}, {"endLine": 1}, {"includeContent": False}]:
+            with self.assertRaises(worker.GuardError):
+                worker.inspect({**req, **override}, self.root)
+
+    def test_search_modes_and_multiple_terms(self):
+        self.file.write_bytes(b"one two\none\nthree\n")
+        (self.root / ".env").write_bytes(b"two")
+        (self.root / "second").write_bytes(b"two\n")
+        req = {"queries": ["one", "two"]}
+        lines = worker.search(req, self.root)
+        self.assertEqual(len(lines["matches"]), 3)
+        files = worker.search({**req, "mode": "files"}, self.root)
+        self.assertCountEqual(files["matches"], [{"path": "test.txt"}, {"path": "second"}])
+        self.assertTrue(worker.search({**req, "mode": "files", "limit": 1}, self.root)["truncated"])
+        self.assertEqual(worker.search({**req, "mode": "count"}, self.root)["count"], 3)
+        for bad in [{}, {"queries": []}, {**req, "query": "x"}, {"queries": [""]}, {"queries": ["x"] * 17}]:
+            with self.assertRaises(worker.GuardError):
+                worker.search(bad, self.root)
+
+    def test_batch_is_ordered_read_only_and_preserves_failures(self):
+        req = {"policy": self.policy, "workdir": "/example", "op": "batch"}
+        ops = [{"op": "doctor"}, {"op": "inspect", "paths": ["test.txt"]},
+               {"op": "list"}, {"op": "search", "query": "old"}]
+        with patch.object(worker, "workspace", return_value=(self.root, self.root)):
+            actual = worker.handle({**req, "operations": ops})
+            self.assertTrue(actual["ok"])
+            self.assertEqual(actual["results"], [worker.handle({**req, **item}) for item in ops])
+            partial = worker.handle({**req, "operations": [{"op": "inspect", "paths": [".env"]}, ops[-1]]})
+            self.assertFalse(partial["ok"])
+            self.assertIn("Sensitive", partial["results"][0]["error"])
+            self.assertEqual(partial["results"][1], actual["results"][-1])
+            for invalid in [[], ops * 3, [{"op": "batch"}], [{"op": "apply"}], [{"op": "list", "workdir": "/"}]]:
+                with self.assertRaises(worker.GuardError):
+                    worker.handle({**req, "operations": invalid})
+
+    def test_read_session_rejects_writes_and_accepts_next_frame(self):
+        requests = [{"id": 1, "op": "apply"}, {"id": 2, "op": "list", "policy": {}, "workdir": "relative"}]
+        result = subprocess.run([sys.executable, "-B", worker.__file__, "--read-session"],
+                                input=b"".join(worker.encode(r) + b"\n" for r in requests),
+                                capture_output=True, timeout=5, check=True)
+        replies = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([reply["id"] for reply in replies], [1, 2])
+        self.assertIn("Read session only", replies[0]["result"]["error"])
+        self.assertIn("absolute", replies[1]["result"]["error"])
+
     def test_binary_rejected(self):
         self.file.write_bytes(b"a\x00b")
         with self.assertRaises(worker.GuardError):
@@ -107,6 +168,21 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result["status"], "previewed")
         self.assertIn("+new", result["diff"])
         self.assertEqual(self.file.read_bytes(), b"old\n")
+
+    def test_preview_commit_rechecks_both_sides_before_writing(self):
+        req = {**self.request(False), "previewJobId": "old-job", "previewHashes": {"test.txt": "0" * 64}}
+        with patch.object(worker.subprocess, "run", self.fake_parser):
+            failed = worker.apply(req, self.root, self.root, self.policy)
+            self.assertIn("PREVIEW_MISMATCH", failed["error"])
+            self.assertEqual(self.file.read_bytes(), b"old\n")
+            req["previewHashes"]["test.txt"] = worker.digest(b"new\n")
+            result = worker.apply(req, self.root, self.root, self.policy)
+            self.assertTrue(result["ok"])
+            self.assertNotIn("diff", result)
+            self.assertEqual(json.loads(Path(result["auditPath"]).read_text())["previewJobId"], "old-job")
+            self.assertEqual((Path(result["backupPath"]) / "test.txt").read_bytes(), b"old\n")
+            with self.assertRaisesRegex(worker.GuardError, "HASH_CONFLICT"):
+                worker.apply(req, self.root, self.root, self.policy)
 
     def test_apply_backups_and_audit(self):
         with patch.object(worker.subprocess, "run", self.fake_parser):

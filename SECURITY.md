@@ -14,6 +14,8 @@ Root locks only coordinate this tool. Hash checks catch many accidental concurre
 
 Backups and audit records contain private remote data and remain on the remote host. Restrict their access and plan disk retention. Do not attach them to public issues. Tool results may also contain file content, hashes and paths visible in your local AI session.
 
+Read sessions accept only read operations, have an idle lifetime of 30 seconds on the client, and never dispatch a patch. Preview identifiers temporarily retain patch text and hashes in client memory. They are single-use references bound to the host and workdir, not a substitute for authorization. Submission re-parses the original patch and checks both the original and previewed file hashes. Restarting the MCP process invalidates outstanding references.
+
 ## Reporting
 
 For a vulnerability, contact the repository owner privately through an available GitHub contact channel. Do not post credentials, real server details or exploit output in public issues.

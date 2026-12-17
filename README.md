@@ -12,6 +12,7 @@
 | `remote_inspect` | 读取 UTF-8 文件并返回 SHA-256；不存在的文件返回 `null` |
 | `remote_list` | 列出允许工作目录内的单层目录，返回类型与截断标记 |
 | `remote_search` | 在允许工作目录内递归搜索 UTF-8 普通文本，返回路径、行号及截断标记 |
+| `remote_batch` | 同一主机和工作目录的一次请求可合并 1 至 8 个独立只读操作，按输入顺序返回结果 |
 | `remote_apply_patch` | 核对哈希，在暂存副本应用标准 Codex 补丁，预览或备份后写回 |
 
 支持 Add / Update / Delete，最多 32 个文件。暂不支持移动文件、二进制文件、符号链接、硬链接、远端 Windows、任意命令执行或后台任务管理。
@@ -19,6 +20,26 @@
 目录和搜索默认跳过隐藏项、符号链接、依赖目录和常见密钥文件；搜索按字面文本匹配，不支持正则表达式，最多扫描 10000 个目录项、16 MiB 文件，单文件最多 2 MiB，最多返回 200 条匹配。目录最多返回 500 项。结果可能截断或跳过无法读取的文件，请检查 `truncated` 和 `skippedFiles`。这些过滤不是敏感信息检测器；搜索输出仍可能包含敏感文本。扫描期间的并发路径替换不受操作系统沙箱保护。
 
 这是现有 SSH 工作流的增强层。需要通用命令和传输时，可以并行使用原版 SSH MCP，例如 `@aiondadotcom/mcp-ssh`；本项目不修改或复制其实现，也不依赖该包。
+
+## 批量查询与连接复用
+
+`remote_batch` 将同一目录的独立查询合并到一次请求。例如下方的两个关键词可共用一次目录扫描，后续按需读取对应文件。每项保留独立的 `ok`。任一失败时外层 `ok: false`，检查 `results` 确认失败项。批内串行执行，不保证文件系统快照一致。合计输出预算 7 MiB，超限时拆批。拒绝嵌套、跨目录覆盖和写操作。
+
+```json
+{
+  "host": "development",
+  "workdir": "/ABSOLUTE/PATH/TO/EDITABLE/WORKSPACE",
+  "operations": [
+    {"op": "doctor"},
+    {"op": "inspect", "paths": ["AGENTS.md", "README.md"]},
+    {"op": "search", "queries": ["train_model", "load_dataset"], "mode": "files"}
+  ]
+}
+```
+
+- `remote_search` 传单个 `query` 或 1 至 16 个 `queries`，任一词匹配即命中。同一行命中多个词只算一行。`mode` 默认 `lines`，可选 `files` 返回去重路径或 `count` 返回命中行数。`limit` 限制返回行数或路径数。计数模式受扫描上限约束，截断或跳过文件时结果不完整。
+- `remote_inspect` 可传 `startLine` 和/或 `endLine`，从 1 开始、含两端，对所有路径生效。返回片段、`totalLines` 和完整文件哈希。超出尾部返回空片段。仅核验用 `includeContent: false`，不能同时指定行号。2 MiB 仍按原文件合计。
+- MCP 进程为每个主机保留至多一个短时只读 SSH 进程，工作目录改变或空闲 30 秒关闭。并发额外请求和所有补丁使用独立进程。请求按 ID 匹配，失败不自动重放。无需更改 SSH 配置或安装常驻服务。
 
 ## 前提
 
@@ -83,13 +104,15 @@ Codex 的 STDIO 配置方式参见 [官方 MCP 文档](https://learn.chatgpt.com
 
 ## 推荐使用流程
 
-仓库提供可选的通用 [remote-workbench skill](skills/remote-workbench/SKILL.md)。可将该目录复制到个人 Codex skills 目录；主机配置和凭据仍放在本机私人配置中。
+仓库提供可选的通用 [remote-dev skill](skills/remote-dev/SKILL.md)。可将该目录复制到个人 Codex skills 目录；主机配置和凭据仍放在本机私人配置中。
 
 1. 在允许工作目录中调用 `remote_inspect`，读取所有将修改的文件。
 2. 构造补丁，`expectedHashes` 必须完整列出每个目标：现有文件使用检查结果，新建文件使用 `null`。
 3. 先调用 `remote_apply_patch`，保留默认 `dryRun: true`，核对 diff。
-4. 明确需要应用时，使用同一补丁和哈希，设置 `dryRun: false`。
-5. 检查返回状态，并通过现有 SSH 工作流执行项目测试。
+4. 授权提交时，传同一 `host`、`workdir`、`previewId` 和 `dryRun: false`。兼容旧调用方式，仍可传完整补丁与原哈希。
+5. 核对返回状态，用 `includeContent: false` 批量复核目标、存在性及提交前后哈希，再执行项目测试。
+
+完整预览的 `previewId` 仅在同一 MCP 进程有效，最多保留最近 16 份、10 分钟、一次性使用。提交时从内存取回原请求，在新暂存区重新解析，核对原文件与预览结果哈希，成功时省略重复 diff。截断的预览没有 ID，应先缩小补丁并检查完整差异。过期或已使用时先查目标与审计，再重新预览。
 
 参数示例（哈希必须来自真实检查，不能照抄占位值）：
 

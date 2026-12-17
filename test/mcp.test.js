@@ -19,10 +19,15 @@ test('MCP initialization, tools/list and schema error without contacting any rea
   try {
     await client.connect(transport);
     const result = await client.listTools();
-    assert.deepEqual(result.tools.map(tool => tool.name).sort(), ['remote_apply_patch', 'remote_doctor', 'remote_inspect', 'remote_list', 'remote_search']);
+    assert.deepEqual(result.tools.map(tool => tool.name).sort(), ['remote_apply_patch', 'remote_batch', 'remote_doctor', 'remote_inspect', 'remote_list', 'remote_search']);
     assert.equal(result.tools.find(tool => tool.name === 'remote_apply_patch').annotations.destructiveHint, true);
     const invalid = await client.callTool({ name: 'remote_doctor', arguments: { host: 'unconfigured', workdir: '/' } });
     assert.equal(invalid.isError, true);
+    for (const operations of [[], [{ op: 'apply' }], [{ op: 'batch' }], [{ op: 'list', workdir: '/' }]]) {
+      const bad = await client.callTool({ name: 'remote_batch', arguments: { host: 'development', workdir: '/example', operations } });
+      assert.equal(bad.isError, true);
+      assert.match(bad.content[0].text, /validation/i);
+    }
   } finally {
     await client.close();
     await rm(dir, { recursive: true, force: true });

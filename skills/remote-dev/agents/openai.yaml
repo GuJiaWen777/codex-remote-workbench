@@ -1,0 +1,12 @@
+interface:
+  display_name: "Remote Dev"
+  short_description: "访问远程服务器项目，读取源码与规则，预览并应用带哈希校验的补丁"
+  default_prompt: "使用 $remote-dev 访问指定远程项目，先确认连接与项目规则，再完成我的请求。"
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "remote_workbench"
+      description: "已配置的远程项目连接、文件检查与补丁 MCP"
+      transport: "stdio"
+policy:
+  allow_implicit_invocation: true
